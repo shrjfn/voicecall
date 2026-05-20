@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Voice Call</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #1a1a2e;
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+    }
+    .card {
+      background: #16213e;
+      border-radius: 20px;
+      padding: 40px;
+      width: 320px;
+      text-align: center;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+    }
+    h1 { font-size: 24px; margin-bottom: 8px; }
+    .subtitle { color: #888; font-size: 14px; margin-bottom: 32px; }
+    input {
+      width: 100%;
+      padding: 14px;
+      border-radius: 12px;
+      border: 2px solid #333;
+      background: #0f3460;
+      color: #fff;
+      font-size: 18px;
+      text-align: center;
+      letter-spacing: 4px;
+      margin-bottom: 16px;
+      outline: none;
+    }
+    input:focus { border-color: #4f8ef7; }
+    button {
+      width: 100%;
+      padding: 14px;
+      border-radius: 12px;
+      border: none;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: 0.2s;
+      margin-bottom: 12px;
+    }
+    #joinBtn { background: #4f8ef7; color: #fff; }
+    #joinBtn:hover { background: #3a7bd5; }
+    #joinBtn:disabled { background: #333; cursor: not-allowed; }
+    #muteBtn { background: #2a2a4a; color: #fff; display: none; }
+    #muteBtn.muted { background: #e74c3c; }
+    #leaveBtn { background: #e74c3c; color: #fff; display: none; }
+    .status {
+      margin-top: 16px;
+      font-size: 14px;
+      color: #888;
+      min-height: 20px;
+    }
+    .status.connected { color: #2ecc71; }
+    .status.error { color: #e74c3c; }
+    .dot {
+      display: inline-block;
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #2ecc71;
+      margin-right: 6px;
+      animation: pulse 1.5s infinite;
+    }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; }
+      50% { opacity: 0.3; }
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Voice Call</h1>
+    <p class="subtitle">Private & encrypted</p>
+
+    <input type="text" id="roomInput" placeholder="ROOM CODE" maxlength="10" />
+    <button id="joinBtn">Join Call</button>
+    <button id="muteBtn">Mute</button>
+    <button id="leaveBtn">Leave Call</button>
+    <div class="status" id="status">Enter a room code to start</div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    let pc = null;
+    let localStream = null;
+    let currentRoom = null;
+    let isMuted = false;
+
+    const roomInput = document.getElementById('roomInput');
+    const joinBtn = document.getElementById('joinBtn');
+    const muteBtn = document.getElementById('muteBtn');
+    const leaveBtn = document.getElementById('leaveBtn');
+    const statusEl = document.getElementById('status');
+
+    const iceConfig = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ]
+    };
+
+    function setStatus(msg, type) {
+      statusEl.className = 'status ' + (type || '');
+      statusEl.innerHTML = type === 'connected'
+        ? '<span class="dot"></span>' + msg
+        : msg;
+    }
+
+    joinBtn.addEventListener('click', async () => {
+      const room = roomInput.value.trim().toUpperCase();
+      if (!room) return setStatus('Please enter a room code', 'error');
+
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      } catch (e) {
+        return setStatus('Microphone access denied', 'error');
+      }
+
+      currentRoom = room;
+      socket.emit('join', room);
+      setStatus('Connecting...');
+      joinBtn.disabled = true;
+      roomInput.disabled = true;
+    });
+
+    muteBtn.addEventListener('click', () => {
+      isMuted = !isMuted;
+      localStream.getAudioTracks().forEach(t => t.enabled = !isMuted);
+      muteBtn.textContent = isMuted ? 'Unmute' : 'Mute';
+      muteBtn.classList.toggle('muted', isMuted);
+    });
+
+    leaveBtn.addEventListener('click', () => {
+      socket.emit('leave', currentRoom);
+      hangup();
+    });
+
+    socket.on('joined', (room, isFirst) => {
+      if (isFirst) setStatus('Waiting for friend to join...');
+      muteBtn.style.display = 'block';
+      leaveBtn.style.display = 'block';
+    });
+
+    socket.on('full', () => {
+      setStatus('Room is full (max 2 people)', 'error');
+      joinBtn.disabled = false;
+      roomInput.disabled = false;
+      if (localStream) localStream.getTracks().forEach(t => t.stop());
+    });
+
+    socket.on('ready', async () => {
+      pc = createPeerConnection();
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      socket.emit('offer', offer, currentRoom);
+    });
+
+    socket.on('offer', async (offer) => {
+      pc = createPeerConnection();
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+      await pc.setRemoteDescription(offer);
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      socket.emit('answer', answer, currentRoom);
+    });
+
+    socket.on('answer', async (answer) => {
+      await pc.setRemoteDescription(answer);
+    });
+
+    socket.on('ice', async (candidate) => {
+      try { await pc.addIceCandidate(candidate); } catch (e) {}
+    });
+
+    socket.on('peer-left', () => {
+      setStatus('Friend disconnected', 'error');
+      hangup(false);
+    });
+
+    function createPeerConnection() {
+      const peer = new RTCPeerConnection(iceConfig);
+
+      peer.onicecandidate = ({ candidate }) => {
+        if (candidate) socket.emit('ice', candidate, currentRoom);
+      };
+
+      peer.ontrack = ({ streams }) => {
+        const audio = new Audio();
+        audio.srcObject = streams[0];
+        audio.play();
+        setStatus('Connected', 'connected');
+      };
+
+      peer.onconnectionstatechange = () => {
+        if (peer.connectionState === 'failed') {
+          setStatus('Connection failed — try again', 'error');
+          hangup();
+        }
+      };
+
+      return peer;
+    }
+
+    function hangup(resetUI) {
+      if (resetUI === undefined) resetUI = true;
+      if (pc) { pc.close(); pc = null; }
+      if (localStream) { localStream.getTracks().forEach(t => t.stop()); localStream = null; }
+      if (resetUI) {
+        joinBtn.disabled = false;
+        roomInput.disabled = false;
+        muteBtn.style.display = 'none';
+        leaveBtn.style.display = 'none';
+        setStatus('Call ended');
+      }
+      currentRoom = null;
+    }
+  </script>
+</body>
+</html>
